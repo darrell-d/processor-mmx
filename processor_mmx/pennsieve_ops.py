@@ -51,18 +51,37 @@ def is_mapped(workspace: Path) -> bool:
 
 
 def ensure_mapped(client: Pennsieve, dataset_id: str, workspace: Path) -> None:
-    """Map the dataset into `workspace` if the marker file isn't already there.
+    """Map the dataset into `workspace` if it isn't already mapped.
 
-    Leaves any existing mapping alone — `pennsieve map` isn't idempotent in
-    all cases, and a pre-existing mapping already holds the .pennsieve state
-    we'd overwrite.
+    The agent's Map RPC (see pennsieve-agent/pkg/server/map.go) refuses to
+    map into a folder that already exists — it returns a "Cannot map into
+    folder as folder already exists" status and writes nothing. So:
+
+    1. If the marker is present, we're already mapped — reuse it.
+    2. If the folder exists but has no marker, it's a stale/bogus folder
+       that would silently block the mapping; refuse with a clear error.
+    3. Otherwise, ensure the parent dir exists (so the agent's MkdirAll
+       can succeed on a fresh Windows path) and hand off to the agent.
     """
-    workspace.mkdir(parents=True, exist_ok=True)
     if is_mapped(workspace):
         log.info("Using existing mapped workspace at %s", workspace)
         return
+
+    if workspace.exists():
+        raise RuntimeError(
+            f"{workspace} already exists but is not a mapped dataset "
+            f"(missing {MAPPED_MARKER}). The agent refuses to map into "
+            "a pre-existing folder. Delete or rename it (or pass a "
+            "different --workspace) and re-run."
+        )
+
+    workspace.parent.mkdir(parents=True, exist_ok=True)
     log.info("Mapping dataset %s -> %s", dataset_id, workspace)
-    client.map.map(dataset_id=dataset_id, target_folder=str(workspace))
+    response = client.map.map(dataset_id=dataset_id, target_folder=str(workspace))
+    status = getattr(response, "status", "") or ""
+    if status and "already exists" in status.lower():
+        raise RuntimeError(f"Agent refused to map: {status}")
+    log.info("Map RPC returned: %s", status or "<no status>")
 
 
 def pull_relative_paths(
