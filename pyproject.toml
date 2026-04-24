@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "processor-mmx"
+version = "0.1.0"
+description = "Pull a Pennsieve dataset folder, run Persyst PSCLI /Process, push derivatives back."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    # The `pennsieve` import is provided by the vendored client in
+    # ./vendor/pennsieve-agent-python; install it via
+    # `pip install -r requirements.txt` before / alongside installing
+    # this package. The loose pin here is just a sanity check in case
+    # it's picked up from another source.
+    "pennsieve",
+]
+
+[project.scripts]
+processor-mmx = "processor_mmx.cli:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+
+[tool.setuptools.packages.find]
+include = ["processor_mmx*"]
+exclude = ["tests*", "vendor*"]
+
+[tool.setuptools.package-data]
+# Ship the bundled MMX alongside the Python modules so the installed
+# package can resolve it at Path(__file__).parent / "resources" / ...
+processor_mmx = ["resources/*.mmx"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

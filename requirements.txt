@@ -1,0 +1,11 @@
+# Install order: this file pulls in the vendored Pennsieve agent client
+# from ./vendor/ and (optionally) the processor-mmx package itself.
+# Intended use: `pip install -r requirements.txt` from the project root.
+
+# Vendored new-agent Pennsieve client (v7.x). Lives here so the tool runs
+# without needing the right version to be on PyPI.
+./vendor/pennsieve-agent-python
+
+# Install processor-mmx itself in editable mode so `processor-mmx` becomes
+# available on PATH and source edits are picked up immediately.
+-e .
