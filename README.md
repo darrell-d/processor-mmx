@@ -8,190 +8,204 @@ to Pennsieve under a `derivatives/` subfolder of the original folder.
 ```
 Pennsieve dataset                         local workspace
   4290-102_1ea8092/                         4290-102_1ea8092/
-    a.lay  a.dat  (.csv is skipped)  --->    a.lay  a.dat
-                                             derivatives/          <-- pushed back
-                                               a.MG2.AF1 ...
+    a.lay  a.dat  metadata.csv  --->        a.lay  a.dat
+                                            derivatives/          <-- pushed back
+                                              a.mg2  a.MG2.AF1
+                                              a.Persyst/  ...
 ```
 
-## Requirements
+Outputs are written **directly into `derivatives/`** during processing
+(via a hard-link/copy of the inputs), so the source folder stays clean.
+The CSV sidecar is never pulled.
 
-- Windows with Persyst Insight installed (provides `PSCLI.exe`).
-  Default path: `C:\Program Files (x86)\Persyst\Insight`.
-- Python 3.9+.
-- The [Pennsieve Agent](https://github.com/Pennsieve/pennsieve-agent)
-  installed, configured, running (`pennsieve agent`), and already pointed
-  at the dataset you want to process (`pennsieve dataset use <id>`).
+## What needs to be on the box
 
-The Pennsieve Python client (v7.x, with the `client.map` API) is
-**vendored** into this repo under `vendor/pennsieve-agent-python/` and
-installed automatically when you run `pip install -r requirements.txt`.
-No separate PyPI step is needed.
+This is a Windows VM that already has the system deps installed. If
+you're on a fresh box, install these first; otherwise skip.
 
-The MMX file used by default — `PedQuEST_Pennsieve_V3_research.mmx` — is
-**bundled** inside the package at
-`processor_mmx/resources/PedQuEST_Pennsieve_V3_research.mmx` and shipped
-with the install, so `processor-mmx` runs without any extra file path
-configuration.
+- **Python 3.12** (not 3.13+ — the vendored Pennsieve client pins
+  `python = ">=3.9,<3.13"`). Verify: `py -3.12 --version`.
+- **Persyst Insight** (provides `PSCLI.exe`).
+- **Pennsieve Agent ≥ 1.8.10** (the `Push` RPC was added in 1.8.10).
+  Verify: `pennsieve --version`.
+- **Pennsieve credentials** configured for whichever profile you'll
+  use. Run `pennsieve config wizard` once if you've never set them up
+  on this Windows account.
 
-> The tool expects the agent to already be running. Start it in a
-> separate terminal with `pennsieve agent` before launching
-> `processor-mmx`.
+## How to run
 
-## Install
+### First time per Windows account — make the venv
 
-One command installs both the vendored Pennsieve client and
-`processor-mmx` itself (editable):
-
-```bash
-cd processor-mmx
+```cmd
+cd C:\processor-mmx
+py -3.12 -m venv .venv
+.venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-That installs:
+PowerShell uses `.\.venv\Scripts\Activate.ps1` instead. If PowerShell
+refuses with "running scripts is disabled":
+```powershell
+Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope Process
+```
+(per-window only, no global change).
 
-1. `vendor/pennsieve-agent-python/` — the new agent client, giving you
-   the `pennsieve.map` module this tool needs.
-2. `processor_mmx/` itself (editable mode), putting the `processor-mmx`
-   console script on `PATH`.
+### Every run — two shells
 
-Or run from source without installing:
-
-```bash
-pip install ./vendor/pennsieve-agent-python
-python run.py            # equivalent to `python -m processor_mmx`
+**Window 1 — keep the agent in the foreground:**
+```cmd
+cd C:\processor-mmx
+.venv\Scripts\activate
+pennsieve agent
 ```
 
-## Configure
+Leave it open. Don't redirect to a file — if the agent crashes you
+want to see the stack trace.
 
-Defaults live in `processor_mmx/config.py`. To override them persistently,
-copy `config.example.ini` to `~/.processor-mmx/config.ini` and edit the
-fields you need. Every flag also has a CLI equivalent (see `--help`); CLI
-flags override the INI file, which overrides the built-in defaults.
-
-Most useful fields:
-
-| Field (INI)         | CLI flag              | Default                                                                      |
-| ------------------- | --------------------- | ---------------------------------------------------------------------------- |
-| `pscli_dir`         | `--pscli-dir`         | `C:\Program Files (x86)\Persyst\Insight`                                     |
-| `mmx_path`          | `--mmx`               | (bundled) `processor_mmx/resources/PedQuEST_Pennsieve_V3_research.mmx`       |
-| `workspace`         | `--workspace`         | `C:\pennsieve_workspace`                                                     |
-| `agent_target`      | `--agent-target`      | `localhost:9000`                                                             |
-| `derivatives_folder`| `--derivatives-folder`| `derivatives`                                                                |
-| `dataset_id`        | `--dataset`           | (agent's currently-active dataset)                                           |
-| `profile_name`      | `--profile`           | (agent's active profile)                                                     |
-
-> The default MMX ships with the package — no setup required. Override
-> per-run with `--mmx "C:\path\to\Custom.MMX"` if you need a different
-> one. If the override path is missing, PSCLI falls back to whatever MMX
-> was last used in the Persyst GUI.
-
-## Usage
-
-The normal, interactive run:
-
-```bash
-processor-mmx
+**Window 2 — run the tool:**
+```cmd
+cd C:\processor-mmx
+.venv\Scripts\activate
+processor-mmx --dataset N:dataset:<your-dataset-id> -v
 ```
 
-Flow:
+The flow: connect → map (first run only) → pick folder from menu →
+pull `.lay`/`.dat` → PSCLI `/Process` per pair → push `derivatives/`.
 
-1. Connects to the local Pennsieve agent.
-2. Resolves the dataset (CLI `--dataset` wins, otherwise uses whatever
-   the agent has active).
-3. Maps the dataset into the local workspace if it's not mapped already.
-4. Lists the top-level folders in the dataset that contain `.lay` files
-   (e.g. `4290-102_1ea8092`) and lets you pick one.
-5. Pulls **only the `.lay` and `.dat`** files in that folder (sidecar
-   `.csv` is intentionally skipped).
-6. Runs `PSCLI /Process /MMX=<mmx>` on each `.lay`/`.dat` pair in
-   sequence.
-7. Detects the new files PSCLI produced, moves them into a
-   `derivatives/` subfolder of the source folder, and pushes that
-   subfolder back to Pennsieve.
+A full run log is appended to `processor-mmx.log` in the current
+directory (every PSCLI command + stdout/stderr, every console message,
+any unhandled exception).
 
-Non-interactive (pick the folder by name and don't prompt):
+## Useful flags
 
-```bash
-processor-mmx --folder 4290-102_1ea8092 --mmx "C:\path\to\Custom.MMX"
+```cmd
+REM Skip the picker — pass folder name explicitly
+processor-mmx --dataset N:dataset:... --folder 4290-19_3b587b3 -v
+
+REM Use a different MMX
+processor-mmx --dataset N:dataset:... --mmx "C:\custom.MMX"
+
+REM Skip pull/PSCLI; just push existing derivatives/ (recovery)
+processor-mmx --dataset N:dataset:... --folder 4290-19_3b587b3 --push-only -v
+
+REM Process locally, don't upload
+processor-mmx --dataset N:dataset:... --no-upload
+
+REM Walk through, skip PSCLI and upload
+processor-mmx --dataset N:dataset:... --dry-run -v
 ```
 
-Dry run — walks through discovery and folder selection, does not invoke
-PSCLI, does not upload:
+`processor-mmx --help` for the full list.
 
-```bash
-processor-mmx --dry-run
-```
+## Configuration
 
-Process locally but skip the upload:
+To avoid retyping flags, drop a config file at
+`%USERPROFILE%\.processor-mmx\config.ini` using `config.example.ini` in
+this repo as a template. CLI flags > INI > built-in defaults.
 
-```bash
-processor-mmx --no-upload
-```
+| Field (INI)         | CLI flag              | Default                                                                |
+| ------------------- | --------------------- | ---------------------------------------------------------------------- |
+| `pscli_dir`         | `--pscli-dir`         | `C:\Program Files (x86)\Persyst\Insight`                               |
+| `mmx_path`          | `--mmx`               | (bundled) `processor_mmx/resources/PedQuEST_Pennsieve_V3_research.mmx` |
+| `workspace`         | `--workspace`         | `C:\pennsieve_workspace`                                               |
+| `derivatives_folder`| `--derivatives-folder`| `derivatives`                                                          |
+| `dataset_id`        | `--dataset`           | (no default — required via flag or INI)                                |
+| `profile_name`      | `--profile`           | (agent's active profile)                                               |
+
+> **`dataset_id` doesn't auto-inherit.** The agent's gRPC API doesn't
+> expose its current dataset back to clients, so `pennsieve dataset
+> use <id>` doesn't propagate to `processor-mmx`. Pin it via flag or
+> in the INI.
+
+## Recovering from failures
+
+Re-running is always safe.
+
+| Where it failed              | Recovery                                                                            |
+| ---------------------------- | ----------------------------------------------------------------------------------- |
+| During pull                  | Re-run. Already-pulled files skipped, placeholders retried.                         |
+| During PSCLI                 | Re-run. Pull is no-op; PSCLI overwrites its own outputs in `derivatives/`.          |
+| Push hangs / agent crashes   | Restart `pennsieve agent` (window 1), then `processor-mmx ... --push-only`.         |
+| Bad workspace state          | `rmdir /s /q C:\pennsieve_workspace` and re-run for a clean slate.                  |
 
 ## Exit codes
 
 | Code | Meaning                                                              |
 | ---- | -------------------------------------------------------------------- |
-| 0    | Success (or user chose to quit the picker).                          |
-| 1    | No candidate folder / no `.lay` + `.dat` pair to process.            |
-| 2    | Environment problem — PSCLI missing, config load failed, map failed. |
-| 3    | At least one PSCLI invocation failed (partial or total).             |
-| 4    | Upload timed out.                                                    |
-| 130  | User hit Ctrl-C.                                                     |
+| 0    | Success.                                                             |
+| 1    | No candidate folder / no `.lay`+`.dat` pair / nothing to push.       |
+| 2    | Environment problem (PSCLI missing, config load failed, map failed). |
+| 3    | At least one PSCLI invocation failed.                                |
+| 4    | Upload timed out / agent unreachable mid-push.                       |
+| 5    | Unhandled exception — full traceback in `processor-mmx.log`.         |
+| 130  | Ctrl-C.                                                              |
 
-## How upload-only-new works
+## Common errors
 
-PSCLI's `/Process` writes its trend artifacts (`.MG2.AF1`, `.MG2.AF2`,
-`.SD4`, etc.) next to the source `.lay` file. The tool snapshots the
-folder contents **before** and **after** running PSCLI, diffs the two,
-and moves the new files into `derivatives/`. The Pennsieve map `push`
-call then uploads only files it sees as locally added — so the original
-`.lay` / `.dat` files are not re-uploaded.
+| Error                                                                    | Fix                                                                            |
+| ------------------------------------------------------------------------ | ------------------------------------------------------------------------------ |
+| `processor-mmx: command not found` / `not recognized as a cmdlet`        | venv not activated — run `.venv\Scripts\activate`.                             |
+| `Package 'pennsieve' requires a different Python: 3.13.x not in ...`     | venv built with 3.13/3.14 — rebuild with `py -3.12 -m venv .venv`.             |
+| `unknown method Push for service v1.Agent`                               | Agent < 1.8.10. Install the latest .msi.                                       |
+| `Could not connect to the Pennsieve agent`                               | Window 1 isn't running.                                                        |
+| `No dataset selected`                                                    | Pass `--dataset` or set `dataset_id` in the INI.                               |
+| `<workspace> exists but is not a mapped dataset`                         | Delete the folder or point `--workspace` elsewhere.                            |
+| Push timed out / connection refused mid-push                             | Agent crashed — check window 1, restart it, recover with `--push-only`.        |
+| PSCLI exit `3221225477` (`0xC0000005`)                                   | Windows access violation in PSCLI — almost always a data issue. Check the log. |
 
-## Development
+## How it works (short version)
 
-```bash
-pip install -r requirements-dev.txt
-pytest
-```
-
-The tests cover the pure-Python pieces (folder scanning, .lay/.dat
-pairing, PSCLI command construction, config loading, derivatives move).
-The Pennsieve map RPCs and the PSCLI subprocess call are intentionally
-not exercised in CI — they need the agent running and a Windows box with
-Persyst installed.
+- **Pull** issues `Pull` RPCs only for files that are still placeholder
+  UUIDs and waits for each file's size on disk to stabilize. Sidesteps
+  a state.json race in the agent's pull goroutine.
+- **Process** copies the `.lay` and hard-links the `.dat` into
+  `derivatives/`, then runs PSCLI on the staged `.lay` — so every
+  artifact (including `.Persyst/` working subdirs) lands directly in
+  `derivatives/`. Staged inputs are unlinked after.
+- **Push** calls `Push` on `derivatives/` and polls `GetMapDiff` for
+  the count of `ADDED` files to drop to zero. The vendored
+  `wait_for_push` doesn't work for multi-file pushes because the agent
+  emits one COMPLETE event per manifest, not per file.
 
 ## Project layout
 
 ```
 processor-mmx/
-├── processor_mmx/
-│   ├── cli.py             # argparse + main()
-│   ├── config.py          # defaults + INI loader
-│   ├── folder_utils.py    # folder discovery, .lay/.dat pairing
-│   ├── mmx.py             # PSCLI subprocess runner
-│   ├── pennsieve_ops.py   # agent connect / map / pull / push wrappers
-│   ├── ui.py              # terminal helpers (menu + confirm)
-│   ├── workflow.py        # end-to-end orchestration
+├── processor_mmx/                 # the package
+│   ├── cli.py                     # argparse + main()
+│   ├── config.py
+│   ├── folder_utils.py
+│   ├── mmx.py                     # PSCLI subprocess runner
+│   ├── pennsieve_ops.py           # agent map/pull/push wrappers
+│   ├── workflow.py                # orchestration
 │   └── resources/
-│       └── PedQuEST_Pennsieve_V3_research.mmx   # bundled default MMX
+│       └── PedQuEST_Pennsieve_V3_research.mmx
 ├── vendor/
-│   └── pennsieve-agent-python/   # vendored new-agent Pennsieve client (v7.x)
-├── tests/                 # pytest suite for the pure-Python layer
-├── config.example.ini     # drop-in config template
+│   └── pennsieve-agent-python/    # vendored Pennsieve client (v7.x)
+├── tests/                         # pytest suite (pure-Python pieces)
+├── config.example.ini
 ├── pyproject.toml
-├── requirements.txt       # installs vendored pennsieve + this package
-├── requirements-dev.txt
-└── run.py                 # convenience launcher: `python run.py`
+├── requirements.txt
+└── run.py                         # `python run.py` if you can't use the console script
 ```
 
-## Known limitations / TODOs
+## Development
 
-- Processes one folder per invocation. Batch mode (multi-select +
-  per-folder loop) is a small extension on top of `workflow.run`.
-- No retry / resume on partial PSCLI failures — rerun the tool; the
-  existing `derivatives/` from the prior run is left alone and the map
-  push only uploads new files, so partial progress is not lost.
-- The bundled `PedQuEST_Pennsieve_V3_research.mmx` is treated as the
-  default for all runs. If you want a different one, pass `--mmx` or set
-  `mmx_path` in the INI config.
+```cmd
+pip install -r requirements-dev.txt
+pytest
+```
+
+Tests cover folder scanning, `.lay`/`.dat` pairing, placeholder
+detection, PSCLI command construction, config loading, the
+in-`derivatives/` staging, the diff-based push wait, and ensure-mapped
+semantics. Actual gRPC and PSCLI subprocesses are not exercised in CI.
+
+## Known limitations
+
+- One folder per invocation.
+- No fine-grained pair-level resume after a PSCLI failure — re-running
+  reprocesses every pair in the chosen folder.
+- Dataset id can't be inherited from the agent's CLI state.
+- The agent has a few known crash paths (panics in pull, state.json
+  races). Run it in the foreground so you can capture stack traces.
