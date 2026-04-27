@@ -75,12 +75,30 @@ def run_process(
     log.info("Running PSCLI: %s", _quote_for_log(cmd))
 
     completed = subprocess.run(cmd, capture_output=True, text=True)
-    return MMXResult(
+    result = MMXResult(
         lay_path=lay_path,
         returncode=completed.returncode,
         stdout=completed.stdout,
         stderr=completed.stderr,
     )
+    # Always record full stdio in the log file — failures often have no
+    # stderr (e.g., Windows access violations exit 0xC0000005), so we want
+    # everything PSCLI wrote captured for after-the-fact debugging.
+    log.info("PSCLI exit=%d for %s", result.returncode, lay_path.name)
+    if result.stdout:
+        log.debug("PSCLI stdout for %s:\n%s", lay_path.name, result.stdout)
+    if result.stderr:
+        log.debug("PSCLI stderr for %s:\n%s", lay_path.name, result.stderr)
+    if not result.success:
+        log.warning(
+            "PSCLI failed (%s): exit=%d (0x%X). stdout=%r stderr=%r",
+            lay_path.name,
+            result.returncode,
+            result.returncode & 0xFFFFFFFF,
+            result.stdout.strip()[-2000:],
+            result.stderr.strip()[-2000:],
+        )
+    return result
 
 
 def _quote_for_log(cmd: list[str]) -> str:

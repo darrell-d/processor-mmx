@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import logging
+import os
 import shutil
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Iterable, Iterator, Optional
 
 from .config import Config
 from .folder_utils import (
@@ -14,7 +15,6 @@ from .folder_utils import (
     find_lay_dat_pairs,
     is_placeholder,
     list_lay_and_dat,
-    snapshot_files,
 )
 from .mmx import MMXResult, run_process, verify_pscli
 from .pennsieve_ops import (
@@ -28,6 +28,16 @@ from .pennsieve_ops import (
 from .ui import pick_folder, print_header
 
 log = logging.getLogger(__name__)
+
+
+def _say(msg: str) -> None:
+    """Print to console AND record in the log at INFO level.
+
+    User-facing messages should use this so the log file mirrors what the
+    user sees, plus the extra detail logged at DEBUG by the modules below.
+    """
+    print(msg)
+    log.info(msg)
 
 
 def run(
@@ -44,61 +54,61 @@ def run(
     print_header("Connecting to Pennsieve agent")
     client = connect(cfg.agent_target, cfg.profile_name)
     dataset_id = resolve_dataset_id(client, cfg.dataset_id)
-    print(f"Dataset: {dataset_id}")
-    print(f"Workspace: {workspace}")
+    _say(f"Dataset: {dataset_id}")
+    _say(f"Workspace: {workspace}")
 
     print_header("Mapping dataset")
     ensure_mapped(client, dataset_id, workspace)
     if not is_mapped(workspace):
-        print("ERROR: map marker not found after ensure_mapped; aborting.")
+        _say("ERROR: map marker not found after ensure_mapped; aborting.")
         return 2
 
     print_header("Available folders")
     folders = find_candidate_folders(workspace)
     if not folders:
-        print(f"No folders with .lay files found under {workspace}.")
-        print("If the dataset just finished mapping, give it a moment and re-run.")
+        _say(f"No folders with .lay files found under {workspace}.")
+        _say("If the dataset just finished mapping, give it a moment and re-run.")
         return 1
 
     folder = pick_folder(folders, preselected=folder_choice)
     if folder is None:
-        print("No folder selected. Exiting.")
+        _say("No folder selected. Exiting.")
         return 0
 
     rel_folder = folder.relative_to(workspace).as_posix()
+    log.info("Selected folder: %s", folder)
 
     print_header(f"Pulling .lay/.dat files from {rel_folder}")
     pulled_pairs = _pull_lay_dat(client, workspace, folder)
     if not pulled_pairs:
-        print("No .lay/.dat pairs present in this folder. Nothing to process.")
+        _say("No .lay/.dat pairs present in this folder. Nothing to process.")
         return 1
 
+    derivatives_dir = folder / cfg.derivatives_folder
+    derivatives_dir.mkdir(exist_ok=True)
+    log.info("Outputs will land directly in %s", derivatives_dir)
+
     print_header("Running PSCLI /Process")
-    before = snapshot_files(folder)
-    results = _process_pairs(cfg, pulled_pairs, dry_run=dry_run)
+    results = _process_pairs_into(cfg, pulled_pairs, derivatives_dir, dry_run=dry_run)
     failed = [r for r in results if not r.success]
     _report_results(results)
     if failed and not any(r.success for r in results):
-        print("All PSCLI runs failed. Aborting before upload.")
+        _say("All PSCLI runs failed. Aborting before upload.")
         return 3
 
-    after = snapshot_files(folder)
-    new_files = sorted(after - before)
-    if not new_files:
-        print("PSCLI produced no new output files. Nothing to upload.")
+    output_files = sorted(_walk_files(derivatives_dir))
+    if not output_files:
+        _say("PSCLI produced no output files. Nothing to upload.")
         return 0 if not failed else 3
 
-    print_header("Collecting outputs into derivatives/")
-    derivatives_dir = folder / cfg.derivatives_folder
-    derivatives_dir.mkdir(exist_ok=True)
-    moved = _move_files_into(new_files, derivatives_dir)
-    for path in moved:
-        print(f"  -> {path.relative_to(folder)}")
-    print(f"Moved {len(moved)} file(s) into {derivatives_dir.relative_to(workspace)}")
+    print_header(f"derivatives/ contents")
+    for path in output_files:
+        _say(f"  -> {path.relative_to(folder)}")
+    _say(f"{len(output_files)} file(s) in {derivatives_dir.relative_to(workspace)}")
 
     if not upload or dry_run:
         reason = "dry run" if dry_run else "--no-upload"
-        print(f"Skipping upload ({reason}).")
+        _say(f"Skipping upload ({reason}).")
         return 0 if not failed else 3
 
     print_header("Pushing derivatives/ to Pennsieve")
@@ -106,12 +116,13 @@ def run(
         completed = push_and_wait(
             client,
             push_path=derivatives_dir,
-            expected_files=len(moved),
+            expected_files=len(output_files),
         )
     except TimeoutError as exc:
-        print(f"Upload timed out: {exc}")
+        log.exception("Upload timed out")
+        _say(f"Upload timed out: {exc}")
         return 4
-    print(f"Upload complete: {completed}/{len(moved)} file(s).")
+    _say(f"Upload complete: {completed}/{len(output_files)} file(s).")
     return 0 if not failed else 3
 
 
@@ -125,61 +136,123 @@ def _pull_lay_dat(client, workspace: Path, folder: Path) -> list[LayDatPair]:
     rel_folder = folder.relative_to(workspace).as_posix()
     all_lay_dat = list_lay_and_dat(folder)
     if not all_lay_dat:
-        print(f"No .lay/.dat files in {rel_folder}.")
+        _say(f"No .lay/.dat files in {rel_folder}.")
         return []
 
     to_pull = [p for p in all_lay_dat if is_placeholder(p)]
     already_local = len(all_lay_dat) - len(to_pull)
     if already_local:
-        print(f"{already_local} file(s) already local — skipping.")
+        _say(f"{already_local} file(s) already local — skipping.")
 
     if to_pull:
-        print(f"Pulling {len(to_pull)} missing file(s)...")
+        _say(f"Pulling {len(to_pull)} missing file(s)...")
         pull_files_and_wait(client, to_pull)
     else:
-        print("All .lay/.dat files already present. Nothing to pull.")
+        _say("All .lay/.dat files already present. Nothing to pull.")
 
     pairs = find_lay_dat_pairs(folder)
     if not pairs:
-        print(f"No matched .lay/.dat pairs in {folder}.")
+        _say(f"No matched .lay/.dat pairs in {folder}.")
     else:
-        print(f"Got {len(pairs)} .lay/.dat pair(s) locally.")
+        _say(f"Got {len(pairs)} .lay/.dat pair(s) locally.")
     return pairs
 
 
-def _process_pairs(cfg: Config, pairs: Iterable[LayDatPair], dry_run: bool) -> list[MMXResult]:
+def _process_pairs_into(
+    cfg: Config,
+    pairs: Iterable[LayDatPair],
+    derivatives_dir: Path,
+    dry_run: bool,
+) -> list[MMXResult]:
+    """Run PSCLI on each pair, with outputs landing inside `derivatives_dir`.
+
+    PSCLI /Process always writes alongside the source .lay file, so we
+    place a working copy of the .lay (and a hard-linked clone of the .dat,
+    so we don't double the disk usage) inside derivatives/. PSCLI then
+    creates every artifact — including any .Persyst/ working subdir —
+    inside derivatives/. After processing we delete the input copy/link
+    so derivatives/ ends up containing only outputs.
+    """
     results: list[MMXResult] = []
     for pair in pairs:
-        print(f"Processing {pair.lay.name}...")
+        _say(f"Processing {pair.lay.name}...")
         if dry_run:
-            print(f"  (dry run) would run PSCLI /Process on {pair.lay}")
+            _say(f"  (dry run) would run PSCLI /Process inside {derivatives_dir}")
             continue
-        result = run_process(
+        result = _run_pscli_in_derivatives(cfg, pair, derivatives_dir)
+        results.append(result)
+        if result.success:
+            _say(f"  OK ({pair.lay.name})")
+        else:
+            _say(
+                f"  FAILED ({pair.lay.name}) exit={result.returncode} "
+                f"(0x{result.returncode & 0xFFFFFFFF:08X})"
+            )
+            if result.stderr.strip():
+                _say(f"  stderr: {result.stderr.strip()}")
+            if result.stdout.strip():
+                # When stderr is empty (common with Windows access
+                # violations), PSCLI sometimes reports the failure on stdout.
+                _say(f"  stdout (last 500 chars): {result.stdout.strip()[-500:]}")
+            _say("  (full PSCLI output recorded in the log file.)")
+    return results
+
+
+def _run_pscli_in_derivatives(cfg: Config, pair: LayDatPair, derivatives_dir: Path) -> MMXResult:
+    """Stage inputs in derivatives_dir, invoke PSCLI, then unstage the inputs."""
+    staged_lay = derivatives_dir / pair.lay.name
+    staged_dat = derivatives_dir / pair.dat.name
+
+    # .lay is small text; copy outright in case PSCLI ever rewrites it.
+    # .dat is large binary; hard-link to avoid duplicate disk usage. Falls
+    # back to copy if the FS doesn't allow hard links (e.g., across volumes).
+    shutil.copy2(pair.lay, staged_lay)
+    _link_or_copy(pair.dat, staged_dat)
+
+    try:
+        return run_process(
             pscli_exe=cfg.pscli_exe,
-            lay_path=pair.lay,
+            lay_path=staged_lay,
             mmx_path=cfg.mmx_path,
             file_type=cfg.file_type,
         )
-        results.append(result)
-        if result.success:
-            print(f"  OK ({pair.lay.name})")
-        else:
-            print(f"  FAILED ({pair.lay.name}) exit={result.returncode}")
-            if result.stderr.strip():
-                print(f"  stderr: {result.stderr.strip()}")
-    return results
+    finally:
+        # Remove the input copies/links so derivatives/ contains only outputs.
+        for path in (staged_lay, staged_dat):
+            try:
+                if path.exists():
+                    path.unlink()
+            except OSError as exc:
+                log.warning("Could not clean up staged input %s: %s", path, exc)
+
+
+def _link_or_copy(src: Path, dst: Path) -> None:
+    """Hard-link `src` to `dst` if possible, otherwise copy.
+
+    Hard links share the same inode/data on disk — instant, no extra
+    space. Falls back to shutil.copy2 if the OS or filesystem refuses
+    (cross-device, permission, exFAT, etc.).
+    """
+    if dst.exists():
+        return
+    try:
+        os.link(src, dst)
+        log.debug("Hard-linked %s -> %s", src, dst)
+    except OSError as exc:
+        log.info("Hard link unavailable for %s -> %s (%s); copying.", src, dst, exc)
+        shutil.copy2(src, dst)
+
+
+def _walk_files(folder: Path) -> Iterator[Path]:
+    """Yield every regular file under `folder`, recursively."""
+    if not folder.is_dir():
+        return
+    for path in folder.rglob("*"):
+        if path.is_file():
+            yield path
 
 
 def _report_results(results: list[MMXResult]) -> None:
     ok = sum(1 for r in results if r.success)
     fail = len(results) - ok
-    print(f"PSCLI results: {ok} succeeded, {fail} failed.")
-
-
-def _move_files_into(files: list[Path], dest: Path) -> list[Path]:
-    moved: list[Path] = []
-    for src in files:
-        target = dest / src.name
-        shutil.move(str(src), str(target))
-        moved.append(target)
-    return moved
+    _say(f"PSCLI results: {ok} succeeded, {fail} failed.")
