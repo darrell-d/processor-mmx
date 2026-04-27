@@ -183,17 +183,100 @@ def pull_files_and_wait(
 def push_and_wait(
     client: Pennsieve,
     push_path: Path,
+    workspace: Path,
     expected_files: int,
-    idle_timeout: float = 300.0,
-    subscriber_id: Optional[int] = None,
+    idle_timeout: float = 600.0,
+    poll_interval: float = 2.0,
 ) -> int:
-    """Push any newly-added local files under `push_path` and wait for completes."""
-    if subscriber_id is None:
-        subscriber_id = os.getpid()
+    """Push new files under `push_path` and wait for the upload to finish.
+
+    We don't use the vendored `Map.wait_for_push` because the agent emits
+    exactly one COMPLETE event per upload manifest (see
+    pennsieve-agent/pkg/server/upload.go updateSubscribers calls — INIT
+    once, IN_PROGRESS per chunk, then a single COMPLETE after the worker
+    pool drains). wait_for_push counts to `expected_files` COMPLETEs, so
+    multi-file pushes never satisfy the predicate and only return on
+    idle timeout.
+
+    Instead poll GetMapDiff: each uploaded file moves out of ADDED once
+    the agent updates its local manifest post-upload (push.go calls
+    updateLocalManifest after the manifest upload completes).
+
+    Returns `expected_files` for parity with the previous signature.
+    Raises TimeoutError if the ADDED count under `push_path` doesn't drop
+    to zero within `idle_timeout` of any progress (the deadline resets on
+    every observed decrement).
+    """
+    rel_target = _rel_to_workspace_with_slash(push_path, workspace)
+
     log.info("push: %s (expecting %d file(s))", push_path, expected_files)
-    client.map.push(str(push_path))
-    return client.map.wait_for_push(
-        expected_files=expected_files,
-        subscriber_id=subscriber_id,
-        idle_timeout=idle_timeout,
-    )
+    response = client.map.push(str(push_path))
+    status = getattr(response, "status", "") or ""
+    log.info("push RPC returned: %s", status or "<no status>")
+    if "no new files" in status.lower():
+        log.info("Agent reports no new files to push; skipping wait.")
+        return 0
+
+    last_remaining = expected_files + 1  # force the first decrement to log
+    last_progress = time.monotonic()
+
+    while True:
+        try:
+            diff_resp = client.map.diff(str(push_path))
+        except Exception as exc:
+            log.warning("diff RPC during push-wait failed (%s); will retry", exc)
+            if time.monotonic() - last_progress >= idle_timeout:
+                raise TimeoutError(
+                    f"Push wait: diff RPC failing for {idle_timeout:.0f}s; "
+                    f"agent may have crashed."
+                )
+            time.sleep(poll_interval)
+            continue
+
+        remaining = _count_added_under(diff_resp, rel_target)
+        if remaining == 0:
+            log.info("Push complete: 0 ADDED files remain under %s", rel_target)
+            return expected_files
+
+        if remaining < last_remaining:
+            log.info(
+                "Push progress: %d ADDED file(s) under %s still pending",
+                remaining, rel_target,
+            )
+            last_remaining = remaining
+            last_progress = time.monotonic()
+
+        if time.monotonic() - last_progress >= idle_timeout:
+            raise TimeoutError(
+                f"Push stalled: {remaining} file(s) still ADDED under "
+                f"{rel_target} after {idle_timeout:.0f}s of no progress."
+            )
+
+        time.sleep(poll_interval)
+
+
+def _rel_to_workspace_with_slash(push_path: Path, workspace: Path) -> str:
+    """Return push_path relative to workspace as 'rel/folder/' (forward slashes)."""
+    rel = push_path.resolve().relative_to(workspace.resolve())
+    out = rel.as_posix().rstrip("/")
+    return f"{out}/"
+
+
+def _count_added_under(diff_resp, rel_target: str) -> int:
+    """Count ADDED entries in `diff_resp` whose path lives under `rel_target`."""
+    # packageStatus.StatusType.ADDED == 0 (see agent.proto packageStatus enum).
+    ADDED = 0
+    count = 0
+    for status in diff_resp.files:
+        if status.changeType != ADDED:
+            continue
+        content = status.content
+        if not content:
+            continue
+        content_dir = (content.path or "").replace("\\", "/").lstrip("/")
+        name = content.name or ""
+        full_rel = f"{content_dir}/{name}" if content_dir else name
+        full_rel = full_rel.lstrip("/")
+        if full_rel.startswith(rel_target):
+            count += 1
+    return count

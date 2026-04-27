@@ -8,6 +8,8 @@ import shutil
 from pathlib import Path
 from typing import Iterable, Iterator, Optional
 
+import grpc
+
 from .config import Config
 from .folder_utils import (
     LayDatPair,
@@ -45,9 +47,11 @@ def run(
     folder_choice: Optional[str] = None,
     upload: bool = True,
     dry_run: bool = False,
+    push_only: bool = False,
 ) -> int:
     """Run the full workflow. Returns an exit code (0 success, non-zero failure)."""
-    verify_pscli(cfg.pscli_exe)
+    if not push_only:
+        verify_pscli(cfg.pscli_exe)
 
     workspace = Path(cfg.workspace).expanduser().resolve()
 
@@ -78,30 +82,40 @@ def run(
     rel_folder = folder.relative_to(workspace).as_posix()
     log.info("Selected folder: %s", folder)
 
-    print_header(f"Pulling .lay/.dat files from {rel_folder}")
-    pulled_pairs = _pull_lay_dat(client, workspace, folder)
-    if not pulled_pairs:
-        _say("No .lay/.dat pairs present in this folder. Nothing to process.")
-        return 1
-
     derivatives_dir = folder / cfg.derivatives_folder
-    derivatives_dir.mkdir(exist_ok=True)
-    log.info("Outputs will land directly in %s", derivatives_dir)
+    failed: list[MMXResult] = []
 
-    print_header("Running PSCLI /Process")
-    results = _process_pairs_into(cfg, pulled_pairs, derivatives_dir, dry_run=dry_run)
-    failed = [r for r in results if not r.success]
-    _report_results(results)
-    if failed and not any(r.success for r in results):
-        _say("All PSCLI runs failed. Aborting before upload.")
-        return 3
+    if push_only:
+        if not derivatives_dir.exists():
+            _say(
+                f"--push-only: {derivatives_dir.relative_to(workspace)} not found. "
+                "Run without --push-only first to produce outputs."
+            )
+            return 1
+    else:
+        print_header(f"Pulling .lay/.dat files from {rel_folder}")
+        pulled_pairs = _pull_lay_dat(client, workspace, folder)
+        if not pulled_pairs:
+            _say("No .lay/.dat pairs present in this folder. Nothing to process.")
+            return 1
+
+        derivatives_dir.mkdir(exist_ok=True)
+        log.info("Outputs will land directly in %s", derivatives_dir)
+
+        print_header("Running PSCLI /Process")
+        results = _process_pairs_into(cfg, pulled_pairs, derivatives_dir, dry_run=dry_run)
+        failed = [r for r in results if not r.success]
+        _report_results(results)
+        if failed and not any(r.success for r in results):
+            _say("All PSCLI runs failed. Aborting before upload.")
+            return 3
 
     output_files = sorted(_walk_files(derivatives_dir))
     if not output_files:
         _say("PSCLI produced no output files. Nothing to upload.")
         return 0 if not failed else 3
 
-    print_header(f"derivatives/ contents")
+    print_header("derivatives/ contents")
     for path in output_files:
         _say(f"  -> {path.relative_to(folder)}")
     _say(f"{len(output_files)} file(s) in {derivatives_dir.relative_to(workspace)}")
@@ -116,14 +130,41 @@ def run(
         completed = push_and_wait(
             client,
             push_path=derivatives_dir,
+            workspace=workspace,
             expected_files=len(output_files),
         )
     except TimeoutError as exc:
         log.exception("Upload timed out")
         _say(f"Upload timed out: {exc}")
         return 4
+    except grpc.RpcError as exc:
+        return _handle_push_rpc_error(exc, cfg, folder, derivatives_dir.relative_to(workspace))
     _say(f"Upload complete: {completed}/{len(output_files)} file(s).")
     return 0 if not failed else 3
+
+
+def _handle_push_rpc_error(
+    exc: "grpc.RpcError", cfg: Config, folder: Path, derivatives_rel: Path
+) -> int:
+    log.exception("Push RPC failed")
+    code = exc.code() if hasattr(exc, "code") else None
+    if code == grpc.StatusCode.UNAVAILABLE:
+        rerun = (
+            f"  processor-mmx --dataset {cfg.dataset_id or '<id>'} "
+            f"--folder {folder.name} --push-only"
+        )
+        _say(
+            "Upload failed: cannot reach the Pennsieve agent. The agent process "
+            "appears to have crashed or been stopped.\n"
+            "  1. Check the window where you ran 'pennsieve agent' for a "
+            "Go panic / stack trace.\n"
+            "  2. Restart it: pennsieve agent\n"
+            f"  3. Re-run, skipping pull/process:\n{rerun}\n"
+            f"     (uploads {derivatives_rel} as-is.)"
+        )
+    else:
+        _say(f"Upload RPC failed ({code}): {exc.details() if hasattr(exc, 'details') else exc}")
+    return 4
 
 
 def _pull_lay_dat(client, workspace: Path, folder: Path) -> list[LayDatPair]:

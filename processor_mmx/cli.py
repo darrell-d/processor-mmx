@@ -80,6 +80,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Process locally but do not push results to Pennsieve.",
     )
     parser.add_argument(
+        "--push-only",
+        action="store_true",
+        help=(
+            "Skip pull and PSCLI; just push the existing derivatives/ folder "
+            "for the chosen folder. Useful for recovering from a previous run "
+            "that finished processing but failed during upload (e.g., agent "
+            "crashed)."
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Print what would happen without invoking PSCLI or uploading.",
@@ -190,6 +200,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             folder_choice=args.folder_choice,
             upload=not args.no_upload,
             dry_run=args.dry_run,
+            push_only=args.push_only,
         )
     except PSCLINotFoundError as exc:
         log.error("PSCLI missing: %s", exc)
