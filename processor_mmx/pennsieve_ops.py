@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Dict, Iterable, List, Optional
 
 from pennsieve import Pennsieve
+
+from .folder_utils import is_placeholder
 
 log = logging.getLogger(__name__)
 
@@ -84,31 +87,97 @@ def ensure_mapped(client: Pennsieve, dataset_id: str, workspace: Path) -> None:
     log.info("Map RPC returned: %s", status or "<no status>")
 
 
-def pull_relative_paths(
+def pull_files_and_wait(
     client: Pennsieve,
-    workspace: Path,
-    relative_paths: Iterable[str],
+    files: Iterable[Path],
     idle_timeout: float = 1800.0,
+    poll_interval: float = 2.0,
+    stable_seconds: float = 5.0,
 ) -> None:
-    """Pull each relative path (forward-slash form) from the mapped dataset.
+    """Issue Pull RPCs for `files` and block until each is fully on disk.
 
-    Waits for every expected path to show up in state.json as local.
-    `idle_timeout` is the idle-window for wait_for_pull — the deadline
-    resets whenever a new file is marked local, so TB-scale single-file
-    transfers are fine.
+    Avoids the agent's `wait_for_pull` because of two pull.go quirks:
+
+    * Each in-flight Pull spawns a goroutine that reads / mutates / writes
+      .pennsieve/state.json. With multiple concurrent pulls the last
+      goroutine to flush wins, so state.json can end up with records for
+      only one of the files we asked for. wait_for_pull then blocks on
+      records that will never appear.
+    * The downloader writes in place via O_TRUNC + io.Copy
+      (download.go:174), so a file's size goes
+      placeholder (~36 B) -> 0 -> growing -> final, which means a naive
+      "size > placeholder threshold" check can fire mid-download.
+
+    Strategy: issue all the Pull RPCs, then poll on disk. A file counts as
+    done when it's no longer a UUID placeholder AND its size has been
+    stable for `stable_seconds`. Idle-timeout resets on any size delta,
+    so a multi-hour single-file transfer is fine as long as bytes keep
+    arriving.
     """
-    # Normalize to forward slashes because state.json stores paths that way.
-    expected = [p.replace("\\", "/").lstrip("/") for p in relative_paths]
-    for rel in expected:
-        full = workspace / rel
-        log.info("pull: %s", rel)
+    file_list: List[Path] = list(files)
+    if not file_list:
+        return
+
+    for full in file_list:
+        log.info("pull: %s", full)
         client.map.pull(str(full))
 
-    client.map.wait_for_pull(
-        target_folder=str(workspace),
-        expected_relative_paths=expected,
-        idle_timeout=idle_timeout,
-    )
+    last_size: Dict[Path, int] = {f: -1 for f in file_list}
+    stable_since: Dict[Path, float] = {f: 0.0 for f in file_list}
+    last_progress = time.monotonic()
+
+    while True:
+        now = time.monotonic()
+        any_growth = False
+        done_count = 0
+
+        for f in file_list:
+            if not f.exists():
+                # Agent hasn't started writing yet; keep waiting.
+                continue
+
+            if is_placeholder(f):
+                # Still the UUID file the Map step wrote. Reset trackers
+                # so a later transition properly re-triggers progress.
+                last_size[f] = -1
+                stable_since[f] = 0.0
+                continue
+
+            try:
+                size = f.stat().st_size
+            except OSError:
+                continue
+
+            if size == 0:
+                # The downloader O_TRUNCs before streaming; treat as
+                # mid-download and don't count toward "stable".
+                continue
+
+            if size != last_size[f]:
+                last_size[f] = size
+                stable_since[f] = now
+                any_growth = True
+            elif now - stable_since[f] >= stable_seconds:
+                done_count += 1
+
+        if done_count == len(file_list):
+            log.info("Pull complete: %d file(s).", done_count)
+            return
+
+        if any_growth:
+            last_progress = now
+
+        if now - last_progress >= idle_timeout:
+            pending = [
+                str(f) for f in file_list if last_size[f] in (-1, 0)
+            ]
+            raise TimeoutError(
+                f"Pull stalled: no progress in {idle_timeout:.0f}s. "
+                f"{len(file_list) - done_count} file(s) not yet complete; "
+                f"first few pending: {pending[:3]}"
+            )
+
+        time.sleep(poll_interval)
 
 
 def push_and_wait(

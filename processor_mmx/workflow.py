@@ -12,6 +12,7 @@ from .folder_utils import (
     LayDatPair,
     find_candidate_folders,
     find_lay_dat_pairs,
+    is_placeholder,
     list_lay_and_dat,
     snapshot_files,
 )
@@ -20,7 +21,7 @@ from .pennsieve_ops import (
     connect,
     ensure_mapped,
     is_mapped,
-    pull_relative_paths,
+    pull_files_and_wait,
     push_and_wait,
     resolve_dataset_id,
 )
@@ -115,20 +116,32 @@ def run(
 
 
 def _pull_lay_dat(client, workspace: Path, folder: Path) -> list[LayDatPair]:
-    """Pull only .lay and .dat files (skip the sidecar CSV), then return pairs."""
+    """Pull only the .lay/.dat files that are still placeholders.
+
+    A placeholder is the small UUID-only file the agent writes during Map;
+    anything larger / non-ASCII is assumed to already be pulled. Sidecar
+    CSV is never pulled.
+    """
     rel_folder = folder.relative_to(workspace).as_posix()
-    placeholders = list_lay_and_dat(folder)
-    if not placeholders:
-        print(f"No .lay/.dat placeholders in {rel_folder}.")
+    all_lay_dat = list_lay_and_dat(folder)
+    if not all_lay_dat:
+        print(f"No .lay/.dat files in {rel_folder}.")
         return []
 
-    rel_paths = [p.relative_to(workspace).as_posix() for p in placeholders]
-    print(f"Pulling {len(rel_paths)} file(s)...")
-    pull_relative_paths(client, workspace, rel_paths)
+    to_pull = [p for p in all_lay_dat if is_placeholder(p)]
+    already_local = len(all_lay_dat) - len(to_pull)
+    if already_local:
+        print(f"{already_local} file(s) already local — skipping.")
+
+    if to_pull:
+        print(f"Pulling {len(to_pull)} missing file(s)...")
+        pull_files_and_wait(client, to_pull)
+    else:
+        print("All .lay/.dat files already present. Nothing to pull.")
 
     pairs = find_lay_dat_pairs(folder)
     if not pairs:
-        print(f"Pull completed but no matched .lay/.dat pairs in {folder}.")
+        print(f"No matched .lay/.dat pairs in {folder}.")
     else:
         print(f"Got {len(pairs)} .lay/.dat pair(s) locally.")
     return pairs

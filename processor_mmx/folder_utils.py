@@ -11,6 +11,13 @@ log = logging.getLogger(__name__)
 LAY_EXT = ".lay"
 DAT_EXT = ".dat"
 
+# The agent's Map RPC writes placeholder files whose entire content is the
+# file's Pennsieve UUID (see pennsieve-agent/pkg/server/map.go touchFile).
+# Real EEG payloads are KB-GB, so a generous small-file + printable-ASCII
+# check distinguishes "not yet pulled" from "already pulled" without
+# relying on .pennsieve/state.json staying in sync with disk.
+_PLACEHOLDER_MAX_SIZE = 256
+
 
 class LayDatPair(NamedTuple):
     lay: Path
@@ -88,3 +95,26 @@ def snapshot_files(folder: Path) -> set[Path]:
     if not folder.is_dir():
         return set()
     return {p for p in folder.iterdir() if p.is_file()}
+
+
+def is_placeholder(path: Path) -> bool:
+    """Return True if `path` is an agent placeholder (still needs pulling).
+
+    Agent placeholders contain a single short line of printable ASCII (the
+    file's Pennsieve UUID). A successfully pulled EEG file is binary and
+    orders of magnitude larger, so any file over `_PLACEHOLDER_MAX_SIZE`
+    or containing non-printable bytes is treated as already-local.
+    """
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return False
+    if size == 0 or size > _PLACEHOLDER_MAX_SIZE:
+        return False
+    try:
+        content = path.read_bytes().strip()
+    except OSError:
+        return False
+    if not content:
+        return False
+    return all(32 <= b < 127 for b in content)

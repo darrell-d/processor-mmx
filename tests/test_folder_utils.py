@@ -5,6 +5,7 @@ import pytest
 from processor_mmx.folder_utils import (
     find_candidate_folders,
     find_lay_dat_pairs,
+    is_placeholder,
     list_lay_and_dat,
     snapshot_files,
 )
@@ -77,3 +78,32 @@ def test_snapshot_files_returns_only_files(tmp_path: Path):
     (tmp_path / "subfolder").mkdir()
     snap = snapshot_files(tmp_path)
     assert snap == {tmp_path / "a.lay"}
+
+
+def test_is_placeholder_detects_uuid_line(tmp_path: Path):
+    p = tmp_path / "a.lay"
+    p.write_text("a117338b-3bb0-45f8-bee0-536a4ac8276c")
+    assert is_placeholder(p)
+
+
+def test_is_placeholder_false_for_large_file(tmp_path: Path):
+    p = tmp_path / "a.dat"
+    p.write_bytes(b"X" * 1024)  # any payload over the threshold
+    assert not is_placeholder(p)
+
+
+def test_is_placeholder_false_for_binary_small_file(tmp_path: Path):
+    p = tmp_path / "a.dat"
+    # small but with non-printable bytes — a partially-pulled binary file
+    p.write_bytes(b"\x00\x01\x02\x03\x04")
+    assert not is_placeholder(p)
+
+
+def test_is_placeholder_false_for_empty_file(tmp_path: Path):
+    p = tmp_path / "a.lay"
+    p.write_bytes(b"")
+    assert not is_placeholder(p)
+
+
+def test_is_placeholder_false_for_missing_file(tmp_path: Path):
+    assert not is_placeholder(tmp_path / "nope.lay")
